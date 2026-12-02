@@ -75,3 +75,56 @@ def test_suggest_moves_render_towards_reference():
     before = abs(ours["warmth_R_minus_B"] - ref["warmth_R_minus_B"])
     after = abs(pred["warmth_R_minus_B"] - ref["warmth_R_minus_B"])
     assert after < before / 2
+
+
+def test_histograms_normalised_and_shifted_by_tint():
+    h = gm.histograms(_gradient_frames(tint=(30, 0, 0)))
+    for k in "YRGB":
+        assert h[k].shape == (256,)
+        assert h[k].sum() == pytest.approx(1.0)
+    mean = lambda v: float((v * np.arange(256)).sum())
+    assert mean(h["R"]) > mean(h["G"]) + 20
+    assert gm.histograms([]) is None
+
+
+def test_text_report_unchanged_by_refactor():
+    ref_frames = _gradient_frames(tint=(20, 0, -20))
+    our_frames = _gradient_frames()
+    ref = gm.measure_frames(ref_frames, palette=False)
+    ours = gm.measure_frames(our_frames, palette=False)
+    lv, ss, pred = gm.suggest(ref, ours, our_frames)
+    txt = gm.report(ref, ours, lv, ss, pred, "ref", "ours")
+    assert "warmth_R_minus_B" in txt and "SUGGESTED FIX" in txt and "2) Saturation x" in txt
+    assert len([r for r in gm.metric_rows(ref, ours, pred) if r[0] == "p50"]) == 1
+
+
+def test_html_report_has_three_histogram_columns(tmp_path):
+    ref_frames = _gradient_frames(tint=(20, 0, -20))
+    our_frames = _gradient_frames()
+    ref = gm.measure_frames(ref_frames, palette=False)
+    ours = gm.measure_frames(our_frames, palette=False)
+    lv, ss, pred = gm.suggest(ref, ours, our_frames)
+    page = gm.html_report(ref, ours, lv, ss, pred, "<ref>", "ours & co", ref_frames, our_frames,
+                          gm.simulate(our_frames, lv, ss))
+    assert page.startswith("<!doctype html>") and page.rstrip().endswith("</html>")
+    assert page.count("<svg") == 12                      # 4 channels x (ref, ours, pred)
+    assert "&lt;ref&gt;" in page and "ours &amp; co" in page  # names are escaped
+    assert "PRED. AFTER" in page and "inBlack" in page
+    # without frames the page still has the table, just no histograms
+    bare = gm.html_report(ref, ours, lv, ss, None, "r", "o")
+    assert "<svg" not in bare and "warmth_R_minus_B" in bare
+
+
+def test_cli_writes_html_report(tmp_path):
+    from PIL import Image
+    from conftest import run_tool
+    for name, tint in (("ref", (20, 0, -20)), ("ours", (0, 0, 0))):
+        d = tmp_path / name
+        d.mkdir()
+        for i, f in enumerate(_gradient_frames(tint=tint)):
+            Image.fromarray(f).save(d / ("f%02d.png" % i))
+    out = tmp_path / "page.html"
+    p = run_tool("grade_match.py", tmp_path / "ref", tmp_path / "ours", "--report", "html", "--out", out)
+    assert p.returncode == 0, p.stderr
+    assert "html report:" in p.stdout
+    assert out.read_text().count("<svg") == 12

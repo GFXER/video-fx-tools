@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `grade_match.py`: `--report html [--out page.html]` writes a self-contained page with side-by-side luma/RGB
+  histograms (reference, ours, predicted after the fix; reference as a dashed overlay), a mid frame of each,
+  the metric table and the suggested Levels/saturation fix. Text output is unchanged.
+
 ## v1.1.0 (2026-11-28)
 
 ### Added

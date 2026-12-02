@@ -73,6 +73,14 @@ python3 grade_match.py ref.mp4 frames_dir/          # a folder of png/jpg/tif fr
 python3 grade_match.py --measure some.mp4           # just print the metrics as JSON
 ```
 Options: `--fps 2 --max 60`, `--all-frames` (keep text cards/UI), `--remeasure`, `--json out.json`.
+
+`--report html` also writes one self-contained page (default `<ours>_grade.html`, or `--out page.html`): luma, R, G
+and B histograms side by side for the reference, our render and the predicted result after the suggested fix, with
+the reference drawn as a dashed line on the other two, plus a mid frame of each, the metric table and the Levels fix.
+```sh
+python3 grade_match.py ref.mp4 my_render.mp4 --report html --out grade.html
+```
+With a `grades.json` id the reference is measured again for this, since the library only stores numbers.
 Optional reference library: point `GRADES_JSON` at a `grades.json` (`{"videos": {"id": {"path": ..., "metrics": ...}}}`)
 and refer to references by id; `path` entries resolve relative to `GRADES_ROOT` (default: the json's folder).
 

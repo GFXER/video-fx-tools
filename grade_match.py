@@ -12,7 +12,8 @@ USAGE
   python3 grade_match.py 69071 my_frames_dir/            # dir of png/jpg/tif frames
   python3 grade_match.py ref.mp4 ours.mp4 --start 2 --dur 10 --ref-start 0 --ref-dur 20
   options: --remeasure (ignore stored grades.json metrics), --all-frames (keep text cards/UI),
-           --json out.json (write deltas + suggestions), --fps 2 --max 60
+           --json out.json (write deltas + suggestions), --fps 2 --max 60,
+           --report html [--out page.html] (also write side-by-side histograms + the table as one HTML page)
 
   # measure one file only
   python3 grade_match.py --measure some.mp4
@@ -543,30 +544,56 @@ ORDER = ["p1", "p5", "p25", "p50", "p75", "p95", "p99", "Y_mean", "crushed_pct",
          "shadows_frac", "mids_frac", "highs_frac", "skin_Y", "skin_hue", "skin_sat"]
 
 
-def report(ref, ours, lv, sat_scale, pred, ref_name, our_name):
+def is_three_dp(k):
+    """metrics printed with 3 decimals (ratios) instead of 1."""
+    return k in ("sat_mean", "mid_slope", "skin_sat") or k.endswith("_frac")
+
+
+def metric_rows(ref, ours, pred=None):
+    """[(metric, ref, ours, delta, status, pred_after or None)] in ORDER; status is "", "ok" or "FIX"."""
     R, O = flat(ref), flat(ours)
     P = flat(pred) if pred else {}
-    L = []
-    L.append("REF : %s\n      look: %s\n      split: %s" % (ref_name, look_words(ref), ref["split_tone"]))
-    L.append("OURS: %s\n      look: %s\n      split: %s" % (our_name, look_words(ours), ours["split_tone"]))
-    L.append("")
-    L.append("%-20s %8s %8s %8s %6s   %8s" % ("metric", "ref", "ours", "delta", "ok?", "pred.after"))
+    rows = []
     for k in ORDER:
         if k not in R or k not in O:
             continue
         dlt = O[k] - R[k]
         tol = TOL.get(k)
         ok = "" if tol is None else ("ok" if abs(dlt) <= tol else "FIX")
-        three = k in ("sat_mean", "mid_slope", "skin_sat") or k.endswith("_frac")
-        pa = (("%8.3f" if three else "%8.1f") % P[k]) if k in P else ""
-        fmt = "%-20s %8.3f %8.3f %+8.3f %6s   %s" if three else "%-20s %8.1f %8.1f %+8.1f %6s   %s"
-        L.append(fmt % (k, R[k], O[k], dlt, ok, pa))
+        rows.append((k, R[k], O[k], dlt, ok, P.get(k)))
+    return rows
+
+
+def crush_warning(ref, ours):
+    """the 'detail is gone' warning lines, or [] when our blacks are not much denser than the ref's."""
+    oc, rc = ours["crushed_pct"], ref["crushed_pct"]
+    if oc - rc <= 15:
+        return []
+    return ["%.0f %% of our pixels are crushed to Y<4 (ref %.0f %%). That detail is GONE: a Levels layer on top can only" % (oc, rc),
+            "lift a flat black slab (see p1..p25 in pred.after). First remove/soften whatever crushes (Levels input black,",
+            "Curves toe, Exposure offset, vignette/Multiply ramp, look strength), re-render and run this again."]
+
+
+def sat_line(sat_scale):
+    return ("Saturation x%.2f after the Levels -> Hue/Saturation Master Sat %+d, or Colorista V Saturation ~%+d "
+            "(both approx. linear in chroma; verify)" % (sat_scale, round((sat_scale - 1) * 100), round((sat_scale - 1) * 100)))
+
+
+def report(ref, ours, lv, sat_scale, pred, ref_name, our_name):
+    L = []
+    L.append("REF : %s\n      look: %s\n      split: %s" % (ref_name, look_words(ref), ref["split_tone"]))
+    L.append("OURS: %s\n      look: %s\n      split: %s" % (our_name, look_words(ours), ours["split_tone"]))
     L.append("")
-    if O["crushed_pct"] - R["crushed_pct"] > 15:
-        L.append("!! %.0f %% of our pixels are crushed to Y<4 (ref %.0f %%). That detail is GONE: a Levels layer on top can only"
-                 % (O["crushed_pct"], R["crushed_pct"]))
-        L.append("!! lift a flat black slab (see p1..p25 in pred.after). First remove/soften whatever crushes (Levels input black,")
-        L.append("!! Curves toe, Exposure offset, vignette/Multiply ramp, look strength), re-render and run this again.")
+    L.append("%-20s %8s %8s %8s %6s   %8s" % ("metric", "ref", "ours", "delta", "ok?", "pred.after"))
+    for k, r, o, dlt, ok, p in metric_rows(ref, ours, pred):
+        three = is_three_dp(k)
+        pa = (("%8.3f" if three else "%8.1f") % p) if p is not None else ""
+        fmt = "%-20s %8.3f %8.3f %+8.3f %6s   %s" if three else "%-20s %8.1f %8.1f %+8.1f %6s   %s"
+        L.append(fmt % (k, r, o, dlt, ok, pa))
+    L.append("")
+    warn = crush_warning(ref, ours)
+    if warn:
+        L.extend("!! " + w for w in warn)
         L.append("")
     L.append("SUGGESTED FIX (apply on ONE adjustment layer above our grade, then re-measure)")
     L.append("1) AE Levels (Individual Controls), 8-bpc units (divide by 255 for 32-bpc / Pro Levels 0-1):")
@@ -577,9 +604,20 @@ def report(ref, ours, lv, sat_scale, pred, ref_name, our_name):
     L.append("   (as 0-1:  " + "  ".join("%s ib %.3f iw %.3f g %.2f ob %.3f ow %.3f" % (
         c, lv[c]["in_black"] / 255, lv[c]["in_white"] / 255, lv[c]["gamma"], lv[c]["out_black"] / 255, lv[c]["out_white"] / 255)
         for c in "RGB") + ")")
-    L.append("2) Saturation x%.2f after the Levels -> Hue/Saturation Master Sat %+d, or Colorista V Saturation ~%+d "
-             "(both approx. linear in chroma; verify)" % (sat_scale, round((sat_scale - 1) * 100), round((sat_scale - 1) * 100)))
-    # plain-language hints
+    L.append("2) " + sat_line(sat_scale))
+    hints = fix_notes(ref, ours)
+    if hints:
+        L.append("3) Notes:")
+        for h in hints:
+            L.append("   - " + h)
+    if pred:
+        L.append("'pred.after' = our frames with 1)+2) applied in numpy and re-measured (expected residual).")
+    return "\n".join(L)
+
+
+def fix_notes(ref, ours):
+    """plain-language hints next to the Levels/saturation fix."""
+    R, O = flat(ref), flat(ours)
     hints = []
     dw = O["warmth_R_minus_B"] - R["warmth_R_minus_B"]
     if abs(dw) > TOL["warmth_R_minus_B"]:
@@ -607,13 +645,137 @@ def report(ref, ours, lv, sat_scale, pred, ref_name, our_name):
         if rw != ow_:
             hints.append("%s cast: ref '%s' vs ours '%s' (the per-channel %s handles it)." % (
                 b, rw, ow_, {"shadows": "inBlack/outBlack", "mids": "gamma", "highs": "inWhite"}[b]))
-    if hints:
-        L.append("3) Notes:")
-        for h in hints:
-            L.append("   - " + h)
+    return hints
+
+
+# ----------------------------------------------------------------------------- html report
+HIST_CHANNELS = (("Y", "luma", "#d8d8d8"), ("R", "red", "#ff5a52"), ("G", "green", "#4cd964"), ("B", "blue", "#4a90ff"))
+
+
+def histograms(frames):
+    """pooled 256-bin histograms {"Y","R","G","B"} of uint8 RGB frames, each normalised to sum 1 (None if no pixels)."""
+    if not frames:
+        return None
+    h = {k: np.zeros(256) for k, _, _ in HIST_CHANNELS}
+    for f in frames:
+        x = f.reshape(-1, 3)
+        h["Y"] += np.bincount(np.clip(np.round(luma(f).ravel()), 0, 255).astype(np.int64), minlength=256)
+        for i, c in enumerate("RGB"):
+            h[c] += np.bincount(x[:, i].astype(np.int64), minlength=256)
+    tot = h["Y"].sum()
+    if tot == 0:
+        return None
+    return {k: v / tot for k, v in h.items()}
+
+
+def _smooth(v, k=5):
+    """box blur for display only; Levels on 8-bit data leaves comb gaps that hide the shape."""
+    return np.convolve(v, np.ones(k) / k, mode="same")
+
+
+def _hist_path(v, top, w, h):
+    xs = np.linspace(0, w, 256)
+    ys = h - np.clip(v / top, 0, 1) * (h - 2)
+    pts = " ".join("%.1f,%.1f" % (x, y) for x, y in zip(xs, ys))
+    return "M0,%d L%s L%d,%d Z" % (h, pts, w, h)
+
+
+def hist_svg(v, color, top, outline=None, w=256, h=96):
+    """one histogram panel as inline SVG; outline = the ref histogram drawn as a thin line on top for comparison."""
+    s = ['<svg viewBox="0 0 %d %d" width="%d" height="%d" role="img">' % (w, h, w, h),
+         '<rect width="%d" height="%d" fill="#111"/>' % (w, h)]
+    for q in (64, 128, 192):
+        s.append('<line x1="%.1f" x2="%.1f" y1="0" y2="%d" stroke="#2a2a2a"/>' % (q * w / 255, q * w / 255, h))
+    s.append('<path d="%s" fill="%s" fill-opacity="0.55" stroke="%s" stroke-width="1"/>' % (_hist_path(v, top, w, h), color, color))
+    if outline is not None:
+        s.append('<path d="%s" fill="none" stroke="#fff" stroke-width="1" stroke-dasharray="3 2" opacity="0.8"/>'
+                 % _hist_path(outline, top, w, h))
+    s.append("</svg>")
+    return "".join(s)
+
+
+def _frame_png_b64(frame, longest=256):
+    """a small PNG of one frame as base64, or None without Pillow."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    import base64
+    import io
+    im = Image.fromarray(frame)
+    s = longest / max(im.size)
+    if s < 1:
+        im = im.resize((max(2, int(im.size[0] * s)), max(2, int(im.size[1] * s))), Image.BILINEAR)
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def html_report(ref, ours, lv, sat_scale, pred, ref_name, our_name, ref_frames=None, our_frames=None, pred_frames=None):
+    """self-contained HTML page: side-by-side histograms (ref | ours | predicted after), metric table, fix.
+
+    Histograms need frames; a column whose frames are missing is left out. Thumbnails need Pillow."""
+    from html import escape
+    cols = [(n, f) for n, f in (("REF", ref_frames), ("OURS", our_frames), ("PRED. AFTER", pred_frames)) if f]
+    hists = [(n, histograms(f), f) for n, f in cols]
+    hists = [(n, hh, f) for n, hh, f in hists if hh is not None]
+    ref_h = next((hh for n, hh, _ in hists if n == "REF"), None)
+    css = ("body{background:#0b0b0d;color:#ddd;font:14px/1.45 -apple-system,Helvetica,Arial,sans-serif;margin:24px}"
+           "h1{font-size:18px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 8px}"
+           "table{border-collapse:collapse}td,th{padding:3px 10px;text-align:right}th{color:#888;font-weight:500}"
+           "td:first-child,th:first-child{text-align:left}tr:nth-child(even) td{background:#141416}"
+           ".fix{color:#ff6b5e;font-weight:600}.ok{color:#5fd068}.grid td{padding:4px;vertical-align:top}"
+           ".lab{color:#888;font-size:12px}.warn{color:#ff6b5e}img{display:block;max-width:256px}code{color:#9cf}")
+    H = ["<!doctype html><html><head><meta charset=\"utf-8\"><title>grade match</title><style>%s</style></head><body>" % css]
+    H.append("<h1>grade match</h1>")
+    H.append('<p><span class="lab">REF</span> %s<br><span class="lab">look</span> %s<br><span class="lab">split</span> %s</p>'
+             % (escape(ref_name), escape(look_words(ref)), escape(ref["split_tone"])))
+    H.append('<p><span class="lab">OURS</span> %s<br><span class="lab">look</span> %s<br><span class="lab">split</span> %s</p>'
+             % (escape(our_name), escape(look_words(ours)), escape(ours["split_tone"])))
+    if hists:
+        H.append("<h2>Histograms</h2>")
+        if ref_h is not None and len(hists) > 1:
+            H.append('<p class="lab">dashed line = reference, drawn on every column; same vertical scale per row; '
+                     'guides at 64 / 128 / 192</p>')
+        H.append('<table class="grid"><tr><th></th>%s</tr>' % "".join("<th>%s</th>" % escape(n) for n, _, _ in hists))
+        thumbs = [_frame_png_b64(f[len(f) // 2]) for _, _, f in hists]
+        if all(thumbs):
+            H.append('<tr><td class="lab">mid frame</td>%s</tr>'
+                     % "".join('<td><img alt="" src="data:image/png;base64,%s"></td>' % t for t in thumbs))
+        for key, label, color in HIST_CHANNELS:
+            sm = [_smooth(hh[key]) for _, hh, _ in hists]
+            ref_sm = _smooth(ref_h[key]) if ref_h is not None else None
+            # ignore the 0/255 end bins when scaling: black bars and clipped whites would flatten everything else
+            top = max(float(v[2:-2].max()) for v in sm) or 1.0
+            cells = []
+            for (n, _, _), v in zip(hists, sm):
+                cells.append("<td>%s</td>" % hist_svg(v, color, top, None if n == "REF" else ref_sm))
+            H.append('<tr><td class="lab">%s</td>%s</tr>' % (label, "".join(cells)))
+        H.append("</table>")
+    H.append("<h2>Metrics</h2><table><tr><th>metric</th><th>ref</th><th>ours</th><th>delta</th><th>ok?</th><th>pred. after</th></tr>")
+    for k, r, o, dlt, ok, p in metric_rows(ref, ours, pred):
+        f = "%.3f" if is_three_dp(k) else "%.1f"
+        H.append('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class="%s">%s</td><td>%s</td></tr>' % (
+            k, f % r, f % o, ("%+" + f[1:]) % dlt, ok.lower(), ok, (f % p) if p is not None else ""))
+    H.append("</table>")
+    for w in crush_warning(ref, ours):
+        H.append('<p class="warn">%s</p>' % escape(w))
+    H.append("<h2>Suggested fix</h2><p>One adjustment layer above our grade, then re-measure.</p>")
+    H.append("<p>1) AE Levels (Individual Controls), 8-bpc units (divide by 255 for 32-bpc / Pro Levels 0-1)</p>")
+    H.append("<table><tr><th>ch</th><th>inBlack</th><th>inWhite</th><th>gamma</th><th>outBlack</th><th>outWhite</th></tr>")
+    for c in "RGB":
+        p = lv[c]
+        H.append("<tr><td>%s</td><td>%.1f</td><td>%.1f</td><td>%.3f</td><td>%.1f</td><td>%.1f</td></tr>"
+                 % (c, p["in_black"], p["in_white"], p["gamma"], p["out_black"], p["out_white"]))
+    H.append("</table>")
+    H.append("<p>2) %s</p>" % escape(sat_line(sat_scale)))
+    notes = fix_notes(ref, ours)
+    if notes:
+        H.append("<p>3) Notes</p><ul>%s</ul>" % "".join("<li>%s</li>" % escape(n) for n in notes))
     if pred:
-        L.append("'pred.after' = our frames with 1)+2) applied in numpy and re-measured (expected residual).")
-    return "\n".join(L)
+        H.append('<p class="lab">pred. after = our frames with 1) + 2) applied in numpy and re-measured (expected residual).</p>')
+    H.append("</body></html>")
+    return "\n".join(H)
 
 
 def resolve_ref(ref, remeasure=False):
@@ -648,6 +810,9 @@ def main():
     ap.add_argument("--all-frames", action="store_true")
     ap.add_argument("--remeasure", action="store_true")
     ap.add_argument("--json")
+    ap.add_argument("--report", choices=("text", "html"), default="text",
+                    help="html: also write a page with side-by-side histograms (ref | ours | predicted after)")
+    ap.add_argument("--out", help="html report path (default: <ours name>_grade.html in the current folder)")
     a = ap.parse_args()
     if a.measure:
         m, _, _, info = analyse(a.measure, a.fps, a.max, a.start, a.dur, a.all_frames)
@@ -656,12 +821,21 @@ def main():
         return
     if not (a.ref and a.ours):
         ap.error("need REF and OURS (or --measure FILE)")
-    refm, refp, refname = resolve_ref(a.ref, a.remeasure or a.ref_start is not None or a.ref_dur is not None or a.all_frames)
+    html = a.report == "html"
+    # the html histograms need the reference's frames, so stored library metrics are not enough there
+    refm, refp, refname = resolve_ref(a.ref, html or a.remeasure or a.ref_start is not None or a.ref_dur is not None or a.all_frames)
+    rframes = None
     if refm is None:
-        refm, _, _, _ = analyse(refp, a.fps, a.max, a.ref_start, a.ref_dur, a.all_frames)
+        refm, rframes, _, _ = analyse(refp, a.fps, a.max, a.ref_start, a.ref_dur, a.all_frames)
     ours, oframes, _, _ = analyse(a.ours, a.fps, a.max, a.start, a.dur, a.all_frames)
     lv, ss, pred = suggest(refm, ours, oframes)
     print(report(refm, ours, lv, ss, pred, refname, a.ours))
+    if html:
+        out = a.out or os.path.splitext(os.path.basename(os.path.normpath(a.ours)))[0] + "_grade.html"
+        pframes = simulate(oframes, lv, ss) if oframes else None
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(html_report(refm, ours, lv, ss, pred, refname, a.ours, rframes, oframes, pframes))
+        print("html report: " + out)
     if a.json:
         json.dump({"ref": refname, "ours": a.ours, "ref_metrics": refm, "our_metrics": ours, "levels": lv,
                    "sat_scale": ss, "predicted": pred}, open(a.json, "w"), indent=1)
