@@ -11,13 +11,20 @@ copy/paste P-frames to extend motion), done on a raw MPEG-4 Part 2 elementary st
 
 Usage (ffmpeg on PATH, or set FFMPEG=/path/to/ffmpeg):
   python3 datamosh.py --a clipA.mov --b clipB.mov --out mosh.mov [--fps 30] [--w 1080 --h 1920]
-        [--q 3] [--bloom 45:12,80:6] [--keep-cut-i]
-  --bloom F:N  repeat the P-frame at output frame F (counted in the concatenated clip) N extra times.
+        [--q 3] [--bloom 45:12,80:6] [--keep-cut-i] [--preview [DIV]] [--compare before_after.gif]
+  --bloom F:N  repeat the P-frame at input frame F (counted in the concatenated clip) N extra times.
+  --preview    fast low-res pass (size / DIV, default 3) to an H.264 *_preview.mp4. Same fps and frame numbers
+               as the full pass, so --bloom values tuned on the preview carry over unchanged.
+  --compare    also write clean | moshed side by side (.gif or .mp4) to judge the mosh at a glance.
   Tips (tutorial): never delete the first I-frame; mosh works best when B has strong motion; re-encode the result.
 """
 import argparse, os, shutil, subprocess, sys, tempfile
 
 FFMPEG = os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"   # env FFMPEG overrides PATH lookup
+
+PREVIEW_DIV = 3        # --preview with no value: 1080x1920 -> 360x640
+COMPARE_MAX_W = 960    # side-by-side width cap (both halves together)
+GIF_MAX_FPS = 15
 
 
 def run(cmd):
@@ -55,8 +62,81 @@ def vop_type(v):
     return (v[4] >> 6) & 3  # 0 I, 1 P, 2 B, 3 S
 
 
+def parse_blooms(spec):
+    """'45:12,80:6' -> {45: 12, 80: 6}. Frames >= 0, repeats >= 1; bad tokens exit with a clear message."""
+    blooms = {}
+    for tok in filter(None, (t.strip() for t in spec.split(","))):
+        try:
+            f, n = (int(x) for x in tok.split(":"))
+        except ValueError:
+            raise SystemExit(f"--bloom: '{tok}' is not F:N (frame:repeats), e.g. 45:12")
+        if f < 0 or n < 1:
+            raise SystemExit(f"--bloom: '{tok}' needs frame >= 0 and repeats >= 1")
+        blooms[f] = blooms.get(f, 0) + n
+    return blooms
+
+
+def mosh_vops(vops, types, blooms, keep_cut_i=False):
+    """Drop every I-VOP after the first and repeat bloomed P-VOPs.
+
+    Returns (out_vops, cut_frames, bad_blooms): cut_frames = input frame numbers of the dropped I-VOPs,
+    bad_blooms = {frame: reason} for --bloom frames that were skipped (past the end, or not a P-frame).
+    """
+    out, cuts = [], []
+    for k, v in enumerate(vops):
+        if types[k] == 0 and k > 0 and not keep_cut_i:
+            cuts.append(k)
+            continue
+        out.append(v)
+        if k in blooms and types[k] == 1:
+            out.extend([v] * blooms[k])
+    names = {0: "I", 2: "B", 3: "S"}
+    bad = {}
+    for f in sorted(blooms):
+        if f >= len(vops):
+            bad[f] = f"past the end ({len(vops)} frames)"
+        elif types[f] != 1:
+            bad[f] = f"{names.get(types[f], '?')}-frame, not P"
+    return out, cuts, bad
+
+
+def even(x):
+    return max(2, int(round(x / 2.0)) * 2)
+
+
+def preview_size(w, h, div):
+    """Output size of a --preview pass: w/div x h/div, rounded to even numbers (H.264 4:2:0 needs that)."""
+    if div <= 1:
+        raise SystemExit("--preview needs a divisor > 1 (e.g. 2, 3, 4)")
+    return even(w / div), even(h / div)
+
+
+def preview_path(out):
+    """mosh.mov -> mosh_preview.mp4 (previews are always H.264, never overwrite the full-quality file)."""
+    return os.path.splitext(out)[0] + "_preview.mp4"
+
+
+def compare_filter(w, h, fps, gif):
+    """filter_complex for clean [0:v] | moshed [1:v] side by side, scaled to fit COMPARE_MAX_W."""
+    half = min(w, COMPARE_MAX_W // 2)
+    cw, ch = even(half), even(h * half / float(w))
+    g = (f"[0:v]scale={cw}:{ch},setsar=1[l];[1:v]scale={cw}:{ch},setsar=1[r];"
+         f"[l][r]hstack=inputs=2")   # moshed side runs longer with --bloom; the clean side holds its last frame
+    if gif:
+        g += (f",fps={min(fps, GIF_MAX_FPS):g},split[a][b];[a]palettegen=stats_mode=diff[p];"
+              f"[b][p]paletteuse=dither=bayer:bayer_scale=4")
+    return g + "[v]"
+
+
+def write_stream(path, header, vops):
+    with open(path, "wb") as fh:
+        fh.write(header)
+        for v in vops:
+            fh.write(v)
+
+
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Real datamosh: drop the I-frame at the A/B cut, bloom P-frames.")
     ap.add_argument("--a", required=True)
     ap.add_argument("--b", required=True)
     ap.add_argument("--out", required=True)
@@ -66,45 +146,64 @@ def main():
     ap.add_argument("--q", type=int, default=3, help="mpeg4 qscale 1..31 (higher = blockier mosh)")
     ap.add_argument("--bloom", default="", help="F:N[,F:N] repeat P-frame at frame F N times")
     ap.add_argument("--keep-cut-i", action="store_true", help="keep I-frames (debug: no mosh)")
+    ap.add_argument("--preview", nargs="?", type=float, const=PREVIEW_DIV, default=None, metavar="DIV",
+                    help=f"fast low-res pass: size / DIV (default {PREVIEW_DIV}), H.264 to <out>_preview.mp4")
+    ap.add_argument("--compare", default="", metavar="FILE",
+                    help="also write clean | moshed side by side (.gif or .mp4)")
     a = ap.parse_args()
 
+    blooms = parse_blooms(a.bloom)
+    w, h, out = a.w, a.h, a.out
+    if a.preview is not None:
+        w, h = preview_size(a.w, a.h, a.preview)
+        out = preview_path(a.out)
+    if a.compare and not a.compare.lower().endswith((".gif", ".mp4")):
+        raise SystemExit("--compare must end in .gif or .mp4")
+
     tmp = tempfile.mkdtemp(prefix="mosh_")
-    durA = probe_duration(a.a)
-    raw = os.path.join(tmp, "in.m4v")
-    vf = f"scale={a.w}:{a.h}:force_original_aspect_ratio=increase,crop={a.w}:{a.h},fps={a.fps},setsar=1"
-    run([FFMPEG, "-v", "error", "-y", "-i", a.a, "-i", a.b, "-filter_complex",
-         f"[0:v]{vf}[x];[1:v]{vf}[y];[x][y]concat=n=2:v=1:a=0[v]", "-map", "[v]",
-         "-c:v", "mpeg4", "-vtag", "xvid", "-q:v", str(a.q), "-g", "100000", "-bf", "0",
-         "-sc_threshold", "1000000000", "-force_key_frames", f"{durA:.4f}", "-mpv_flags", "+strict_gop", "-f", "m4v", raw])
+    try:
+        durA = probe_duration(a.a)
+        raw = os.path.join(tmp, "in.m4v")
+        vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={a.fps},setsar=1"
+        run([FFMPEG, "-v", "error", "-y", "-i", a.a, "-i", a.b, "-filter_complex",
+             f"[0:v]{vf}[x];[1:v]{vf}[y];[x][y]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+             "-c:v", "mpeg4", "-vtag", "xvid", "-q:v", str(a.q), "-g", "100000", "-bf", "0",
+             "-sc_threshold", "1000000000", "-force_key_frames", f"{durA:.4f}", "-mpv_flags", "+strict_gop",
+             "-f", "m4v", raw])
 
-    header, vops = split_vops(open(raw, "rb").read())
-    types = [vop_type(v) for v in vops]
-    blooms = {}
-    for tok in filter(None, a.bloom.split(",")):
-        f, n = tok.split(":")
-        blooms[int(f)] = int(n)
+        with open(raw, "rb") as fh:
+            header, vops = split_vops(fh.read())
+        types = [vop_type(v) for v in vops]
+        out_vops, cuts, bad = mosh_vops(vops, types, blooms, a.keep_cut_i)
+        moshed = os.path.join(tmp, "mosh.m4v")
+        write_stream(moshed, header, out_vops)
+        print(f"VOPs {len(vops)} (I={types.count(0)} P={types.count(1)} B={types.count(2)}), dropped I={len(cuts)}, "
+              f"out frames {len(out_vops)}")
+        if cuts:
+            print("cut at frame " + ", ".join(map(str, cuts)) + " (bloom the P-frames right after it)")
+        for f, why in bad.items():
+            print(f"warning: --bloom {f}:{blooms[f]} skipped, frame {f} is {why}", file=sys.stderr)
 
-    out_vops, dropped = [], 0
-    for k, v in enumerate(vops):
-        if types[k] == 0 and k > 0 and not a.keep_cut_i:
-            dropped += 1
-            continue
-        out_vops.append(v)
-        if k in blooms and types[k] == 1:
-            out_vops.extend([v] * blooms[k])
-    moshed = os.path.join(tmp, "mosh.m4v")
-    with open(moshed, "wb") as fh:
-        fh.write(header)
-        for v in out_vops:
-            fh.write(v)
-    print(f"VOPs {len(vops)} (I={types.count(0)} P={types.count(1)} B={types.count(2)}), dropped I={dropped}, "
-          f"out frames {len(out_vops)}")
+        if a.preview is not None:
+            enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p"]
+        elif out.lower().endswith(".mov"):
+            enc = ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]
+        else:
+            enc = ["-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p"]
+        run([FFMPEG, "-v", "error", "-y", "-err_detect", "ignore_err", "-fflags", "+genpts", "-r", str(a.fps),
+             "-i", moshed, *enc, "-r", str(a.fps), out])
+        print(("wrote preview " if a.preview is not None else "wrote ") + f"{out} ({w}x{h})")
 
-    enc = ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"] if a.out.lower().endswith(".mov") \
-        else ["-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p"]
-    run([FFMPEG, "-v", "error", "-y", "-err_detect", "ignore_err", "-fflags", "+genpts", "-r", str(a.fps),
-         "-i", moshed, *enc, "-r", str(a.fps), a.out])
-    print("wrote", a.out)
+        if a.compare:
+            gif = a.compare.lower().endswith(".gif")
+            run([FFMPEG, "-v", "error", "-y", "-err_detect", "ignore_err", "-fflags", "+genpts",
+                 "-r", str(a.fps), "-i", raw, "-r", str(a.fps), "-i", moshed,
+                 "-filter_complex", compare_filter(w, h, a.fps, gif), "-map", "[v]",
+                 *([] if gif else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]),
+                 a.compare])
+            print("wrote compare", a.compare, "(left clean, right moshed)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

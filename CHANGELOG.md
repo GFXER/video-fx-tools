@@ -6,6 +6,13 @@
 - `grade_match.py`: `--report html [--out page.html]` writes a self-contained page with side-by-side luma/RGB
   histograms (reference, ours, predicted after the fix; reference as a dashed overlay), a mid frame of each,
   the metric table and the suggested Levels/saturation fix. Text output is unchanged.
+- `datamosh.py`: `--preview [DIV]` fast low-res H.264 pass to `<out>_preview.mp4` (same fps and frame numbers, so
+  `--bloom` values carry over to the full pass), and `--compare FILE.gif|.mp4` writes the clean cut and the mosh
+  side by side. The tool now prints the cut frame and warns about `--bloom` frames that are not P-frames.
+
+### Fixed
+- `datamosh.py`: the temp folder with the intermediate streams was never deleted. Bad `--bloom` tokens now exit
+  with a clear message instead of a traceback, and the same frame given twice adds up instead of the last one winning.
 
 ## v1.1.0 (2026-11-28)
 

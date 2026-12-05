@@ -38,6 +38,29 @@ python3 datamosh.py --a clipA.mov --b clipB.mov --out mosh.mov --fps 30 --w 1080
 python3 datamosh.py --a clipA.mov --b clipB.mov --out mosh.mov --q 3 --bloom 45:12,80:6
 ```
 `--bloom F:N` repeats the P-frame at frame F (in the joined clip) N extra times. `--keep-cut-i` = no mosh (debug).
+The tool prints the frame of the cut; bloom the P-frames right after it. A `--bloom` frame that is not a P-frame
+(or is past the end) is skipped with a warning.
+
+**Fast preview and before/after.** Tune the mosh on a low-res pass first, then run the full one with the same flags:
+```sh
+# 1. preview: 360x640 H.264 -> mosh_preview.mp4, plus clean | moshed side by side
+python3 datamosh.py --a clipA.mov --b clipB.mov --out mosh.mov --preview --bloom 45:12 --compare ab.gif
+# 2. try other blooms on the preview until it reads right (--preview 4 = quarter size, faster still)
+python3 datamosh.py --a clipA.mov --b clipB.mov --out mosh.mov --preview --bloom 46:8,80:6 --compare ab.gif
+# 3. full quality, same flags without --preview -> mosh.mov (ProRes 422 HQ)
+python3 datamosh.py --a clipA.mov --b clipB.mov --out mosh.mov --bloom 46:8,80:6
+```
+`--preview [DIV]` divides `--w/--h` by DIV (default 3), keeps the fps, and writes `<out>_preview.mp4`, so it never
+touches the full-quality file. Frame numbers are the same as in the full pass, so `--bloom` values carry over; the
+smear itself is a little coarser at the small size. `--compare` takes `.gif` (max 960 px wide, ≤ 15 fps) or `.mp4`:
+left is the clean A→B cut, right is the mosh.
+
+Try it without any footage (ffmpeg test sources):
+```sh
+ffmpeg -f lavfi -i testsrc2=size=640x360:rate=30:duration=2 -pix_fmt yuv420p a.mp4
+ffmpeg -f lavfi -i mandelbrot=size=640x360:rate=30 -t 2 -pix_fmt yuv420p b.mp4
+python3 datamosh.py --a a.mp4 --b b.mp4 --out demo.mp4 --w 640 --h 360 --preview 2 --bloom 61:10 --compare demo.gif
+```
 
 ### curve_fit.py: measure a move and get the After Effects ease
 Tracks a move in a reference clip and returns the value/speed graphs, the fitted 2-key AE temporal ease,
